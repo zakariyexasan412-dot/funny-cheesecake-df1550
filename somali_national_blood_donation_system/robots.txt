@@ -1,0 +1,19 @@
+User-agent: *
+Allow: /
+Allow: /index.html
+Allow: /find_donors.php
+Allow: /hospital_blood.php
+Allow: /questions.php
+
+Disallow: /dashboard.php
+Disallow: /admin_users.php
+Disallow: /profile.php
+Disallow: /login.php
+Disallow: /forgot_password.php
+Disallow: /reset_password.php
+Disallow: /create_request.php
+Disallow: /api.php
+Disallow: /forgot_password_api.php
+Disallow: /includes/
+Disallow: /config.php
+Disallow: /database.sql

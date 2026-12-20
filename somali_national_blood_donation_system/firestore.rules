@@ -1,0 +1,667 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Somali National Blood Donation System
+// ===============================================================
+//
+// 1. Collection: site_settings (docs: bootstrap, public)
+//    - bootstrap: { ownerUid: string (immutable), initializedAt: timestamp }
+//    - public: { heroPhotoUrl: string (<= 700000), updatedAt: timestamp }
+//
+// 2. Collection: usernames/{uname}
+//    - email: string (valid email, <= 160), role: string, uid: string (immutable on update)
+//
+// 3. Collection: users/{uid} (strictly private to doc owner or staff/admin/owner)
+//    - id: int|number, uid: string (== doc uid, immutable), username: string (<= 160),
+//      name: string (1..120), email: string (valid email, <= 160), phone: string (<= 40),
+//      city: string (<= 100), role: string in ['donor','patient','hospital','staff','admin','owner'],
+//      blood_group: string ('' or 8 groups), available: bool, age: string|number,
+//      gender: string (<= 20), address: string (<= 255), hospital_id: int|number|null,
+//      source: string (<= 100), created_at: string (<= 30, immutable)
+//
+// 4. Collection: hospitals/{hid} (e.g. h_1, h_...)
+//    - id: int|number (immutable), name: string (1..160), city: string (1..100),
+//      district: string (<= 100), address: string (<= 255), phone: string (<= 40),
+//      email: string (<= 160), image_url: string (<= 500000), working_hours: string (<= 180),
+//      yearly_served_stats: string (<= 255), issuing_methods: list (<= 10 items),
+//      issuing_notes: string (<= 1000), stock: map (8 blood groups), needs: map (8 blood groups),
+//      ownerUid: string (1..128, immutable)
+//
+// 5. Collection: blood_requests/{reqId}
+//    - id: int|number (immutable), patient_id: int|number|null, patientUid: string|null (immutable),
+//      requester_name: string (1..120), requester_phone: string (1..40), blood_group: 8 groups,
+//      units: int (1..20), hospital: string (1..160), hospital_id: int|number (immutable),
+//      hospitalDocId: string (1..80, immutable), hospitalOwnerUid: string (<= 128, immutable),
+//      city: string (1..100), location: string (<= 200), reason: string (<= 300),
+//      needed_date: string (<= 30), urgency: in ['routine','urgent','emergency'],
+//      notes: string (<= 1000), is_private: bool (immutable), published_by_staff: bool,
+//      status: in ['pending','accepted','declined','completed','cancelled'],
+//      accepted_donor_id: int|number|null, accepted_donor_uid: string|null, helper_note: string (<= 255)
+//
+// 6. Collection: donor_offers/{offerId}
+//    - id: int|number (immutable), donor_user_id: int|number|null, donorUid: string|null (immutable),
+//      donor_name: string (1..120), donor_phone: string (1..40), donor_email: string (<= 160),
+//      blood_group: 8 groups, city: string (1..100), district: string (<= 120),
+//      age: string|number, gender: string (<= 20), address: string (<= 255),
+//      notes: string (<= 1000), is_active: bool, created_at: string (<= 30, immutable)
+//
+// 7. Collection: hospital_donations/{depId}
+//    - id: int|number (immutable), hospital_id: int|number (immutable),
+//      hospitalDocId: string (1..80, immutable), hospitalOwnerUid: string (<= 128, immutable),
+//      donor_user_id: int|number|null, donorUid: string|null (immutable),
+//      donor_name: string (1..120), donor_phone: string (1..40), donor_email: string (<= 160),
+//      donor_city: string (<= 100), donor_district: string (<= 120), donor_age: string|number,
+//      donor_gender: string (<= 20), blood_group: 8 groups (immutable), units: int 1..10 (immutable),
+//      preferred_date: string (<= 30), notes: string (<= 1000), confirmed_donor: bool,
+//      stock_credited: bool, status: in ['pending','confirmed','completed','cancelled'],
+//      created_at: string (<= 30, immutable)
+//
+// 8. Collection: hospital_patient_requests/{ordId}
+//    - id: int|number (immutable), hospital_id: int|number (immutable),
+//      hospitalDocId: string (1..80, immutable), hospitalOwnerUid: string (<= 128, immutable),
+//      patient_user_id: int|number|null, patientUid: string|null (immutable),
+//      patient_name: string (1..120), patient_phone: string (1..40), patient_email: string (<= 160),
+//      patient_city: string (<= 100), patient_address: string (<= 255), reason: string (<= 300),
+//      blood_group: 8 groups (immutable), units: int 1..20 (immutable), units_given: int 0..units,
+//      issuing_method: string (<= 120), urgency: in ['routine','urgent','emergency'],
+//      needed_date: string (<= 30), notes: string (<= 1000), is_private: bool,
+//      status: in ['pending','approved','confirmed','partial','fulfilled','declined','cancelled'],
+//      confirmed_at: string (<= 30), created_at: string (<= 30, immutable)
+//
+// 9. Collection: staff_broadcasts/{bid}
+//    - id: int|number (immutable), hospital_id: int|number|null,
+//      broadcast_type: in ['hospital_need','hospital_stock','patient_request','general'],
+//      blood_group: '' or 8 groups, title: string (1..180), message: string (1..2000),
+//      location: string (<= 180), reason: string (<= 255), is_active: bool,
+//      created_at: string (<= 30, immutable)
+//
+// 10. Collection: questions/{qid}
+//     - id: int|number (immutable), name: string (1..120), phone: string (<= 40),
+//       email: string (<= 160), subject: string (1..180), question: string (1..2000),
+//       reply: string (<= 2000), status: in ['pending','answered'],
+//       created_at: string (<= 30, immutable)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isRealUser() {
+      return isAuthenticated() &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(userId) {
+      return isRealUser() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isRealUser() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+             request.resource.data[field].size() >= minLen &&
+             request.resource.data[field].size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 160 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidBloodGroup(bg) {
+      return bg in ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+    }
+
+    function isValidRole(role) {
+      return role in ['donor', 'patient', 'hospital', 'staff', 'admin', 'owner'];
+    }
+
+    function bootstrapExists() {
+      return exists(/databases/$(database)/documents/site_settings/bootstrap);
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isSystemOwner() {
+      return isRealUser() && hasUserDoc() && userRole() == 'owner';
+    }
+
+    function isAdmin() {
+      return isRealUser() && hasUserDoc() && userRole() == 'admin';
+    }
+
+    function isAdminOrOwner() {
+      return isSystemOwner() || isAdmin();
+    }
+
+    function isStaffOrAbove() {
+      return isRealUser() && hasUserDoc() && userRole() in ['staff', 'admin', 'owner'];
+    }
+
+    function isHospitalTargetValid(hospDocId, ownerUid) {
+      return hospDocId is string &&
+             hospDocId.size() >= 1 && hospDocId.size() <= 80 &&
+             exists(/databases/$(database)/documents/hospitals/$(hospDocId)) &&
+             ownerUid == get(/databases/$(database)/documents/hospitals/$(hospDocId)).data.ownerUid;
+    }
+
+    function isValidStockSlot(m, bg) {
+      return !(bg in m) || (m[bg] is number && m[bg] >= 0 && m[bg] <= 100000);
+    }
+
+    function isValidStockMap(m) {
+      return m is map &&
+             m.keys().hasOnly(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']) &&
+             isValidStockSlot(m, 'A+') && isValidStockSlot(m, 'A-') &&
+             isValidStockSlot(m, 'B+') && isValidStockSlot(m, 'B-') &&
+             isValidStockSlot(m, 'AB+') && isValidStockSlot(m, 'AB-') &&
+             isValidStockSlot(m, 'O+') && isValidStockSlot(m, 'O-');
+    }
+
+    function isValidNeedSlot(m, bg) {
+      return !(bg in m) || (
+               m[bg] is map &&
+               m[bg].keys().hasOnly(['units', 'urgency', 'notes']) &&
+               m[bg].keys().hasAll(['units', 'urgency']) &&
+               m[bg].units is number && m[bg].units >= 1 && m[bg].units <= 10000 &&
+               m[bg].urgency in ['routine', 'urgent', 'emergency'] &&
+               (!('notes' in m[bg]) || (m[bg].notes is string && m[bg].notes.size() <= 255))
+             );
+    }
+
+    function isValidNeedsMap(m) {
+      return m is map &&
+             m.keys().hasOnly(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']) &&
+             isValidNeedSlot(m, 'A+') && isValidNeedSlot(m, 'A-') &&
+             isValidNeedSlot(m, 'B+') && isValidNeedSlot(m, 'B-') &&
+             isValidNeedSlot(m, 'AB+') && isValidNeedSlot(m, 'AB-') &&
+             isValidNeedSlot(m, 'O+') && isValidNeedSlot(m, 'O-');
+    }
+
+    function isValidIssuingMethodsList(arr) {
+      return arr is list &&
+             arr.size() >= 1 &&
+             arr.size() <= 10 &&
+             arr.hasOnly([
+               'Direct Blood Bank Pickup',
+               '24/7 Emergency Issuance',
+               'Doctor Prescription Required',
+               'Family Replacement Program',
+               'Hospital-to-Hospital Transfer',
+               'Scheduled Ward Delivery'
+             ]);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidBootstrap(data) {
+      return hasOnlyAllowedFields(['ownerUid', 'initializedAt']) &&
+             hasRequiredFields(['ownerUid', 'initializedAt']) &&
+             data.ownerUid is string &&
+             data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.initializedAt is timestamp;
+    }
+
+    function isValidPublicSettings(data) {
+      return hasOnlyAllowedFields(['heroPhotoUrl', 'updatedAt']) &&
+             hasRequiredFields(['heroPhotoUrl', 'updatedAt']) &&
+             data.heroPhotoUrl is string &&
+             data.heroPhotoUrl.size() <= 700000 &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameDoc(data) {
+      return hasOnlyAllowedFields(['email', 'role', 'uid']) &&
+             hasRequiredFields(['email', 'role', 'uid']) &&
+             isValidEmail(data.email) &&
+             isValidRole(data.role) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128;
+    }
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields([
+               'id', 'uid', 'username', 'name', 'email', 'phone', 'city', 'role',
+               'blood_group', 'available', 'age', 'gender', 'address',
+               'hospital_id', 'source', 'created_at'
+             ]) &&
+             hasRequiredFields(['id', 'uid', 'username', 'name', 'email', 'phone', 'city', 'role', 'blood_group', 'available', 'created_at']) &&
+             data.id is number &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.username is string && data.username.size() >= 1 && data.username.size() <= 160 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             isValidEmail(data.email) &&
+             data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40 &&
+             data.city is string && data.city.size() >= 1 && data.city.size() <= 100 &&
+             isValidRole(data.role) &&
+             data.blood_group is string &&
+             (data.blood_group == '' || isValidBloodGroup(data.blood_group)) &&
+             (data.role != 'donor' || isValidBloodGroup(data.blood_group)) &&
+             data.available is bool &&
+             (!('age' in data) || (data.age is string && data.age.size() <= 10) || (data.age is number && data.age >= 0 && data.age <= 120)) &&
+             (!('gender' in data) || (data.gender is string && data.gender.size() <= 20)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 255)) &&
+             (!('hospital_id' in data) || data.hospital_id == null || data.hospital_id is number) &&
+             (!('source' in data) || (data.source is string && data.source.size() <= 100)) &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    function isValidHospital(data) {
+      return hasOnlyAllowedFields([
+               'id', 'name', 'city', 'district', 'address', 'phone', 'email',
+               'image_url', 'working_hours', 'yearly_served_stats',
+               'issuing_methods', 'issuing_notes', 'stock', 'needs', 'ownerUid'
+             ]) &&
+             hasRequiredFields(['id', 'name', 'city', 'phone', 'email', 'issuing_methods', 'stock', 'needs', 'ownerUid']) &&
+             data.id is number &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+             data.city is string && data.city.size() >= 1 && data.city.size() <= 100 &&
+             (!('district' in data) || (data.district is string && data.district.size() <= 100)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 255)) &&
+             data.phone is string && data.phone.size() >= 1 && data.phone.size() <= 40 &&
+             isValidEmail(data.email) &&
+             (!('image_url' in data) || (data.image_url is string && data.image_url.size() <= 500000)) &&
+             (!('working_hours' in data) || (data.working_hours is string && data.working_hours.size() <= 180)) &&
+             (!('yearly_served_stats' in data) || (data.yearly_served_stats is string && data.yearly_served_stats.size() <= 255)) &&
+             isValidIssuingMethodsList(data.issuing_methods) &&
+             (!('issuing_notes' in data) || (data.issuing_notes is string && data.issuing_notes.size() <= 1000)) &&
+             isValidStockMap(data.stock) &&
+             isValidNeedsMap(data.needs) &&
+             data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128;
+    }
+
+    function isValidBloodRequest(data) {
+      return hasOnlyAllowedFields([
+               'id', 'patient_id', 'patientUid', 'requester_name', 'requester_phone',
+               'blood_group', 'units', 'hospital', 'hospital_id', 'hospitalDocId',
+               'hospitalOwnerUid', 'city', 'location', 'reason', 'needed_date',
+               'urgency', 'notes', 'is_private', 'published_by_staff', 'status',
+               'accepted_donor_id', 'accepted_donor_uid', 'helper_note'
+             ]) &&
+             hasRequiredFields([
+               'id', 'requester_name', 'requester_phone', 'blood_group', 'units',
+               'hospital', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid',
+               'city', 'needed_date', 'urgency', 'is_private', 'published_by_staff', 'status'
+             ]) &&
+             data.id is number &&
+             (!('patient_id' in data) || data.patient_id == null || data.patient_id is number) &&
+             (!('patientUid' in data) || data.patientUid == null || (data.patientUid is string && data.patientUid.size() <= 128)) &&
+             data.requester_name is string && data.requester_name.size() >= 1 && data.requester_name.size() <= 120 &&
+             data.requester_phone is string && data.requester_phone.size() >= 1 && data.requester_phone.size() <= 40 &&
+             isValidBloodGroup(data.blood_group) &&
+             data.units is int && data.units >= 1 && data.units <= 20 &&
+             data.hospital is string && data.hospital.size() >= 1 && data.hospital.size() <= 160 &&
+             data.hospital_id is number &&
+             data.hospitalDocId is string && data.hospitalDocId.size() >= 1 && data.hospitalDocId.size() <= 80 &&
+             data.hospitalOwnerUid is string && data.hospitalOwnerUid.size() <= 128 &&
+             data.city is string && data.city.size() >= 1 && data.city.size() <= 100 &&
+             (!('location' in data) || (data.location is string && data.location.size() <= 200)) &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 300)) &&
+             data.needed_date is string && data.needed_date.size() >= 4 && data.needed_date.size() <= 30 &&
+             data.urgency in ['routine', 'urgent', 'emergency'] &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             data.is_private is bool &&
+             data.published_by_staff is bool &&
+             data.status in ['pending', 'accepted', 'declined', 'completed', 'cancelled'] &&
+             (!('accepted_donor_id' in data) || data.accepted_donor_id == null || data.accepted_donor_id is number) &&
+             (!('accepted_donor_uid' in data) || data.accepted_donor_uid == null || (data.accepted_donor_uid is string && data.accepted_donor_uid.size() <= 128)) &&
+             (!('helper_note' in data) || (data.helper_note is string && data.helper_note.size() <= 255));
+    }
+
+    function isValidDonorOffer(data) {
+      return hasOnlyAllowedFields([
+               'id', 'donor_user_id', 'donorUid', 'donor_name', 'donor_phone', 'donor_email',
+               'blood_group', 'city', 'district', 'age', 'gender', 'address', 'notes',
+               'is_active', 'created_at'
+             ]) &&
+             hasRequiredFields(['id', 'donor_name', 'donor_phone', 'blood_group', 'city', 'is_active', 'created_at']) &&
+             data.id is number &&
+             (!('donor_user_id' in data) || data.donor_user_id == null || data.donor_user_id is number) &&
+             (!('donorUid' in data) || data.donorUid == null || (data.donorUid is string && data.donorUid.size() <= 128)) &&
+             data.donor_name is string && data.donor_name.size() >= 1 && data.donor_name.size() <= 120 &&
+             data.donor_phone is string && data.donor_phone.size() >= 1 && data.donor_phone.size() <= 40 &&
+             (!('donor_email' in data) || (data.donor_email is string && (data.donor_email == '' || isValidEmail(data.donor_email)))) &&
+             isValidBloodGroup(data.blood_group) &&
+             data.city is string && data.city.size() >= 1 && data.city.size() <= 100 &&
+             (!('district' in data) || (data.district is string && data.district.size() <= 120)) &&
+             (!('age' in data) || (data.age is string && data.age.size() <= 10) || (data.age is number && data.age >= 16 && data.age <= 110)) &&
+             (!('gender' in data) || (data.gender is string && data.gender.size() <= 20)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 255)) &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             data.is_active is bool &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    function isValidHospitalDonation(data) {
+      return hasOnlyAllowedFields([
+               'id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid', 'donor_user_id', 'donorUid',
+               'donor_name', 'donor_phone', 'donor_email', 'donor_city', 'donor_district',
+               'donor_age', 'donor_gender', 'blood_group', 'units', 'preferred_date',
+               'notes', 'confirmed_donor', 'stock_credited', 'status', 'created_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid',
+               'donor_name', 'donor_phone', 'blood_group', 'units', 'preferred_date',
+               'stock_credited', 'status', 'created_at'
+             ]) &&
+             data.id is number &&
+             data.hospital_id is number &&
+             data.hospitalDocId is string && data.hospitalDocId.size() >= 1 && data.hospitalDocId.size() <= 80 &&
+             data.hospitalOwnerUid is string && data.hospitalOwnerUid.size() <= 128 &&
+             (!('donor_user_id' in data) || data.donor_user_id == null || data.donor_user_id is number) &&
+             (!('donorUid' in data) || data.donorUid == null || (data.donorUid is string && data.donorUid.size() <= 128)) &&
+             data.donor_name is string && data.donor_name.size() >= 1 && data.donor_name.size() <= 120 &&
+             data.donor_phone is string && data.donor_phone.size() >= 1 && data.donor_phone.size() <= 40 &&
+             (!('donor_email' in data) || (data.donor_email is string && (data.donor_email == '' || isValidEmail(data.donor_email)))) &&
+             (!('donor_city' in data) || (data.donor_city is string && data.donor_city.size() <= 100)) &&
+             (!('donor_district' in data) || (data.donor_district is string && data.donor_district.size() <= 120)) &&
+             (!('donor_age' in data) || (data.donor_age is string && data.donor_age.size() <= 10) || (data.donor_age is number && data.donor_age >= 16 && data.donor_age <= 110)) &&
+             (!('donor_gender' in data) || (data.donor_gender is string && data.donor_gender.size() <= 20)) &&
+             isValidBloodGroup(data.blood_group) &&
+             data.units is int && data.units >= 1 && data.units <= 10 &&
+             data.preferred_date is string && data.preferred_date.size() >= 4 && data.preferred_date.size() <= 30 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('confirmed_donor' in data) || data.confirmed_donor is bool) &&
+             data.stock_credited is bool &&
+             data.status in ['pending', 'confirmed', 'completed', 'cancelled'] &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    function isValidHospitalOrder(data) {
+      return hasOnlyAllowedFields([
+               'id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid',
+               'patient_user_id', 'patientUid', 'patient_name', 'patient_phone', 'patient_email',
+               'patient_city', 'patient_address', 'reason', 'blood_group', 'units',
+               'units_given', 'issuing_method', 'urgency', 'needed_date', 'notes',
+               'is_private', 'status', 'confirmed_at', 'created_at'
+             ]) &&
+             hasRequiredFields([
+               'id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid',
+               'patient_name', 'patient_phone', 'blood_group', 'units', 'units_given',
+               'urgency', 'needed_date', 'is_private', 'status', 'created_at'
+             ]) &&
+             data.id is number &&
+             data.hospital_id is number &&
+             data.hospitalDocId is string && data.hospitalDocId.size() >= 1 && data.hospitalDocId.size() <= 80 &&
+             data.hospitalOwnerUid is string && data.hospitalOwnerUid.size() <= 128 &&
+             (!('patient_user_id' in data) || data.patient_user_id == null || data.patient_user_id is number) &&
+             (!('patientUid' in data) || data.patientUid == null || (data.patientUid is string && data.patientUid.size() <= 128)) &&
+             data.patient_name is string && data.patient_name.size() >= 1 && data.patient_name.size() <= 120 &&
+             data.patient_phone is string && data.patient_phone.size() >= 1 && data.patient_phone.size() <= 40 &&
+             (!('patient_email' in data) || (data.patient_email is string && (data.patient_email == '' || isValidEmail(data.patient_email)))) &&
+             (!('patient_city' in data) || (data.patient_city is string && data.patient_city.size() <= 100)) &&
+             (!('patient_address' in data) || (data.patient_address is string && data.patient_address.size() <= 255)) &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 300)) &&
+             isValidBloodGroup(data.blood_group) &&
+             data.units is int && data.units >= 1 && data.units <= 20 &&
+             data.units_given is int && data.units_given >= 0 && data.units_given <= data.units &&
+             (!('issuing_method' in data) || (data.issuing_method is string && data.issuing_method.size() <= 120)) &&
+             data.urgency in ['routine', 'urgent', 'emergency'] &&
+             data.needed_date is string && data.needed_date.size() >= 4 && data.needed_date.size() <= 30 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             data.is_private is bool &&
+             data.status in ['pending', 'approved', 'confirmed', 'partial', 'fulfilled', 'declined', 'cancelled'] &&
+             (!('confirmed_at' in data) || (data.confirmed_at is string && data.confirmed_at.size() <= 30)) &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    function isValidBroadcast(data) {
+      return hasOnlyAllowedFields([
+               'id', 'hospital_id', 'broadcast_type', 'blood_group',
+               'title', 'message', 'location', 'reason', 'is_active', 'created_at'
+             ]) &&
+             hasRequiredFields(['id', 'broadcast_type', 'title', 'message', 'is_active', 'created_at']) &&
+             data.id is number &&
+             (!('hospital_id' in data) || data.hospital_id == null || data.hospital_id is number) &&
+             data.broadcast_type in ['hospital_need', 'hospital_stock', 'patient_request', 'general'] &&
+             (!('blood_group' in data) || (data.blood_group is string && (data.blood_group == '' || isValidBloodGroup(data.blood_group)))) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
+             (!('location' in data) || (data.location is string && data.location.size() <= 180)) &&
+             (!('reason' in data) || (data.reason is string && data.reason.size() <= 255)) &&
+             data.is_active is bool &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    function isValidQuestion(data) {
+      return hasOnlyAllowedFields(['id', 'name', 'phone', 'email', 'subject', 'question', 'reply', 'status', 'created_at']) &&
+             hasRequiredFields(['id', 'name', 'subject', 'question', 'reply', 'status', 'created_at']) &&
+             data.id is number &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 180 &&
+             data.question is string && data.question.size() >= 1 && data.question.size() <= 2000 &&
+             data.reply is string && data.reply.size() <= 2000 &&
+             data.status in ['pending', 'answered'] &&
+             data.created_at is string && data.created_at.size() >= 4 && data.created_at.size() <= 30;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /site_settings/bootstrap {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isRealUser() &&
+                       !bootstrapExists() &&
+                       isValidBootstrap(request.resource.data) &&
+                       request.resource.data.ownerUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /site_settings/public {
+      allow read: if isAuthenticated();
+      allow create, update: if isSystemOwner() && isValidPublicSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /usernames/{uname} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isRealUser() &&
+                       isValidUsernameDoc(request.resource.data) &&
+                       (request.resource.data.uid == request.auth.uid || isAdminOrOwner());
+      allow update: if isRealUser() &&
+                       isValidUsernameDoc(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['uid']) &&
+                       (resource.data.uid == request.auth.uid || isSystemOwner());
+      allow delete: if isSystemOwner() || (isRealUser() && resource.data.uid == request.auth.uid);
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaffOrAbove();
+      allow create: if isRealUser() &&
+                       isValidUser(request.resource.data) &&
+                       request.resource.data.uid == uid &&
+                       (
+                         (uid == request.auth.uid && request.resource.data.role in ['donor', 'patient', 'hospital']) ||
+                         (uid == request.auth.uid && request.resource.data.role == 'owner' && bootstrapExists() &&
+                          get(/databases/$(database)/documents/site_settings/bootstrap).data.ownerUid == request.auth.uid) ||
+                         (isSystemOwner() && request.resource.data.role in ['donor', 'patient', 'hospital', 'staff', 'admin', 'owner']) ||
+                         (isAdmin() && request.resource.data.role in ['donor', 'patient', 'hospital', 'staff', 'admin'])
+                       );
+      allow update: if isRealUser() &&
+                       isValidUser(request.resource.data) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged(['uid', 'created_at']) &&
+                       (
+                         (isOwner(uid) &&
+                          request.resource.data.role == resource.data.role &&
+                          request.resource.data.hospital_id == resource.data.hospital_id) ||
+                         isSystemOwner() ||
+                         (isAdmin() && resource.data.role != 'owner' && request.resource.data.role != 'owner')
+                       );
+      allow delete: if isRealUser() &&
+                       uid != request.auth.uid &&
+                       (isSystemOwner() || (isAdmin() && resource.data.role != 'owner'));
+    }
+
+    match /hospitals/{hid} {
+      allow read: if isAuthenticated();
+      allow create: if isRealUser() &&
+                       isValidHospital(request.resource.data) &&
+                       (request.resource.data.ownerUid == request.auth.uid || isAdminOrOwner());
+      allow update: if isRealUser() &&
+                       isValidHospital(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'ownerUid']) &&
+                       (isAdminOrOwner() || resource.data.ownerUid == request.auth.uid);
+      allow delete: if isSystemOwner();
+    }
+
+    match /blood_requests/{reqId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.is_private == false ||
+                      isStaffOrAbove() ||
+                      (isRealUser() && (resource.data.patientUid == request.auth.uid || resource.data.hospitalOwnerUid == request.auth.uid)));
+      allow create: if isAuthenticated() &&
+                       isValidBloodRequest(request.resource.data) &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.accepted_donor_id == null &&
+                       request.resource.data.accepted_donor_uid == null &&
+                       ((isRealUser() && request.resource.data.patientUid == request.auth.uid) ||
+                        (!isRealUser() && request.resource.data.patientUid == null)) &&
+                       isHospitalTargetValid(request.resource.data.hospitalDocId, request.resource.data.hospitalOwnerUid);
+      allow update: if isRealUser() &&
+                       isValidBloodRequest(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'patient_id', 'patientUid', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid', 'is_private']) &&
+                       (
+                         isStaffOrAbove() ||
+                         resource.data.hospitalOwnerUid == request.auth.uid ||
+                         (resource.data.patientUid == request.auth.uid &&
+                          request.resource.data.status == 'cancelled' &&
+                          areImmutableFieldsUnchanged(['published_by_staff', 'accepted_donor_id', 'accepted_donor_uid', 'helper_note'])) ||
+                         (resource.data.is_private == false &&
+                          resource.data.status == 'pending' &&
+                          request.resource.data.status == 'accepted' &&
+                          request.resource.data.accepted_donor_uid == request.auth.uid &&
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'accepted_donor_id', 'accepted_donor_uid', 'helper_note']))
+                       );
+      allow delete: if isAdminOrOwner();
+    }
+
+    match /donor_offers/{offerId} {
+      allow read: if isAuthenticated() &&
+                     (resource.data.is_active == true ||
+                      isStaffOrAbove() ||
+                      (isRealUser() && resource.data.donorUid == request.auth.uid));
+      allow create: if isAuthenticated() &&
+                       isValidDonorOffer(request.resource.data) &&
+                       ((isRealUser() && (request.resource.data.donorUid == request.auth.uid || isStaffOrAbove())) ||
+                        (!isRealUser() && request.resource.data.donorUid == null));
+      allow update: if isRealUser() &&
+                       isValidDonorOffer(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'donorUid', 'created_at']) &&
+                       (isStaffOrAbove() || resource.data.donorUid == request.auth.uid);
+      allow delete: if isRealUser() &&
+                       (isStaffOrAbove() || resource.data.donorUid == request.auth.uid);
+    }
+
+    match /hospital_donations/{depId} {
+      allow read: if isRealUser() &&
+                     (isStaffOrAbove() ||
+                      resource.data.donorUid == request.auth.uid ||
+                      resource.data.hospitalOwnerUid == request.auth.uid);
+      allow create: if isAuthenticated() &&
+                       isValidHospitalDonation(request.resource.data) &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.stock_credited == false &&
+                       ((isRealUser() && request.resource.data.donorUid == request.auth.uid) ||
+                        (!isRealUser() && request.resource.data.donorUid == null)) &&
+                       isHospitalTargetValid(request.resource.data.hospitalDocId, request.resource.data.hospitalOwnerUid);
+      allow update: if isRealUser() &&
+                       isValidHospitalDonation(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid', 'donorUid', 'blood_group', 'units', 'created_at']) &&
+                       !(resource.data.stock_credited == true && request.resource.data.stock_credited == false) &&
+                       (isAdminOrOwner() || resource.data.hospitalOwnerUid == request.auth.uid);
+      allow delete: if isAdminOrOwner();
+    }
+
+    match /hospital_patient_requests/{ordId} {
+      allow read: if isAuthenticated() &&
+                     ((resource.data.status in ['confirmed', 'partial', 'fulfilled'] && resource.data.units_given > 0) ||
+                      resource.data.is_private == false ||
+                      isStaffOrAbove() ||
+                      (isRealUser() && (resource.data.patientUid == request.auth.uid || resource.data.hospitalOwnerUid == request.auth.uid)));
+      allow create: if isAuthenticated() &&
+                       isValidHospitalOrder(request.resource.data) &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.units_given == 0 &&
+                       ((isRealUser() && request.resource.data.patientUid == request.auth.uid) ||
+                        (!isRealUser() && request.resource.data.patientUid == null)) &&
+                       isHospitalTargetValid(request.resource.data.hospitalDocId, request.resource.data.hospitalOwnerUid);
+      allow update: if isRealUser() &&
+                       isValidHospitalOrder(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'hospital_id', 'hospitalDocId', 'hospitalOwnerUid', 'patientUid', 'blood_group', 'units', 'created_at']) &&
+                       (isAdminOrOwner() || resource.data.hospitalOwnerUid == request.auth.uid);
+      allow delete: if isAdminOrOwner();
+    }
+
+    match /staff_broadcasts/{bid} {
+      allow read: if isAuthenticated() && (resource.data.is_active == true || isStaffOrAbove());
+      allow create: if isStaffOrAbove() && isValidBroadcast(request.resource.data);
+      allow update: if isStaffOrAbove() &&
+                       isValidBroadcast(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'created_at']);
+      allow delete: if isStaffOrAbove();
+    }
+
+    match /questions/{qid} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+                       isValidQuestion(request.resource.data) &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.reply == '';
+      allow update: if isStaffOrAbove() &&
+                       isValidQuestion(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['id', 'name', 'subject', 'question', 'created_at']);
+      allow delete: if isStaffOrAbove();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
